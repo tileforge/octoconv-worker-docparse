@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!src/
+!schema/
+!models/
+!fetch_models.py
