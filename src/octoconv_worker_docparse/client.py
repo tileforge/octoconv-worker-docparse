@@ -7,7 +7,7 @@ import ssl
 import threading
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from octoconv_worker_docparse.convert import MAX_INPUT, ConversionError, convert_pdf
@@ -74,7 +74,7 @@ def parse_time(raw):
         return None
     if parsed.tzinfo is None:
         return None
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def renew_wait(lease_seconds, lease_until, deadline, now):
@@ -248,12 +248,12 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
             if until is None:
                 stop.wait()
                 return
-            delay = (until - datetime.now(timezone.utc)).total_seconds()
+            delay = (until - datetime.now(UTC)).total_seconds()
             if delay > 0 and stop.wait(delay):
                 return
             with state_lock:
                 until = state["until"]
-            if stop.is_set() or until is None or datetime.now(timezone.utc) < until:
+            if stop.is_set() or until is None or datetime.now(UTC) < until:
                 continue
             track_stop(run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost")
             return
@@ -264,10 +264,10 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
         while not done.is_set():
             if flag.outcome and flag.outcome != "complete":
                 return
-            wait = renew_wait(lease_seconds, lease_until, deadline, datetime.now(timezone.utc))
+            wait = renew_wait(lease_seconds, lease_until, deadline, datetime.now(UTC))
             if done.wait(wait):
                 return
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             if lease_until is not None and now >= lease_until:
                 track_stop(run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost")
                 return
@@ -300,7 +300,7 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
             except (OriginRejected, OSError, http.client.HTTPException, json.JSONDecodeError):
                 if flag.outcome and flag.outcome != "complete":
                     return
-                if lease_until is not None and datetime.now(timezone.utc) >= lease_until:
+                if lease_until is not None and datetime.now(UTC) >= lease_until:
                     track_stop(run, flag, "lease_lost", core, ctx, token, assignment, "lease_lost")
                     return
                 continue

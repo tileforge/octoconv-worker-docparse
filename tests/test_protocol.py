@@ -3,7 +3,7 @@ import json
 import os
 import time
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -12,7 +12,7 @@ from octoconv_worker_docparse.convert import ConversionError
 
 
 def assignment(fmt="md"):
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return {
         "job_id": str(uuid4()),
         "step_id": str(uuid4()),
@@ -127,12 +127,12 @@ class ProtocolTests(unittest.TestCase):
 
     def test_reject_before_fetch(self):
         for mutation in [
-            dict(parameters={"engine": "remote"}),
-            dict(capability_version=2),
-            dict(capability_id="other"),
-            dict(inputs=[]),
-            dict(outputs=[]),
-            dict(limits={}),
+            {"parameters": {"engine": "remote"}},
+            {"capability_version": 2},
+            {"capability_id": "other"},
+            {"inputs": []},
+            {"outputs": []},
+            {"limits": {}},
         ]:
             events, methods = self.call({**assignment(), **mutation})
             self.assertEqual(methods, [])
@@ -157,7 +157,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual([k for k, _ in events], ["progress", "stopped" if stop else "fail"])
 
     def test_renewal_is_before_expiry(self):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         self.assertEqual(
             client.renew_wait(30, now + timedelta(seconds=8), now + timedelta(seconds=60), now), 4
         )

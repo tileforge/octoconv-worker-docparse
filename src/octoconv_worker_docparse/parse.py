@@ -100,7 +100,7 @@ def main():
 
     try:
         confine(models)
-    except Exception:
+    except (OSError, RuntimeError):
         return 72
     if sys.argv[1] in ("png", "webp"):
         render_covers(Path("source.pdf"), sys.argv[1], list(map(int, sys.argv[3:])), int(sys.argv[2]))

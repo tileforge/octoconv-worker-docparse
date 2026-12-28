@@ -61,7 +61,7 @@ def main():
 
     flag = SimpleNamespace(lease_until=deadline, outcome="")
     for fmt in ["png", "webp"]:
-        plan = dict(enabled=True, format=fmt, sizes=[256], links=["https://example.org/cover"])
+        plan = {"enabled": True, "format": fmt, "sizes": [256], "links": ["https://example.org/cover"]}
         with patch("octoconv_worker_docparse.previews.request", side_effect=upload):
             assert (
                 len(preview_receipts(payload, {"extensions": {"preview": plan}}, None, flag, deadline))
