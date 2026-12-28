@@ -9,6 +9,18 @@ from octoconv_worker_docparse import convert, parse
 
 
 class ConversionTests(unittest.TestCase):
+    def test_memory_guard_ignores_cache_and_unlimited_hosts(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = Path(d)
+            (r / "cgroup.type").write_text("domain")
+            (r / "memory.max").write_text(str(6 << 30))
+            (r / "memory.stat").write_text(f"anon {1 << 30}\nfile {5 << 30}\nshmem 0")
+            self.assertFalse(convert.memory_pressure(r))
+            (r / "memory.stat").write_text(f"anon {5 << 30}\nshmem {512 << 20}")
+            self.assertTrue(convert.memory_pressure(r))
+            (r / "memory.max").write_text("max")
+            self.assertFalse(convert.memory_pressure(r))
+
     def test_exports(self):
         doc = Mock()
         doc.export_to_markdown.return_value = "Тест"

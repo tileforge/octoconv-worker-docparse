@@ -31,6 +31,20 @@ def read_result(path, limit):
         return data
 
 
+def memory_pressure(root=Path("/sys/fs/cgroup")):
+    """Keep headroom for the session client in a limited private cgroup v2."""
+    try:
+        if (root / "cgroup.type").read_text().strip() != "domain":
+            return False
+        limit = int((root / "memory.max").read_text().strip())
+        stats = dict(line.split() for line in (root / "memory.stat").read_text().splitlines())
+        # File cache is reclaimable. Shared memory includes the scratch tmpfs.
+        used = int(stats["anon"]) + int(stats["shmem"])
+        return used >= limit - min(512 << 20, limit // 8)
+    except (OSError, ValueError, KeyError):
+        return False
+
+
 def run_child(directory, target, limit, deadline, cancelled, *, sizes=()):
     env = {
         "HOME": str(directory),
@@ -57,6 +71,8 @@ def run_child(directory, target, limit, deadline, cancelled, *, sizes=()):
     ) as proc:
         try:
             while True:
+                if memory_pressure():
+                    raise ConversionError("memory limit")
                 if cancelled() or time.time() >= deadline:
                     raise ConversionError("timeout")
                 try:

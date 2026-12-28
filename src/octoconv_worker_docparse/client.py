@@ -43,6 +43,10 @@ class StopFlag:
         self._lock = threading.Lock()
         self.outcome = ""
         self.lease_until = 0.0
+        self.deadline = None
+
+    def stopped(self):
+        return bool(self.outcome)
 
     def claim(self, outcome):
         with self._lock:
@@ -126,21 +130,27 @@ def _headers(token, attempt, content_type):
     return headers
 
 
-def post_json(core, ctx, path, body, token="", attempt="", timeout=60):
+def post_json(
+    core, ctx, path, body, token="", attempt="", timeout=60, *, deadline=None, cancelled=None
+):
     status, payload = request(
         "POST",
         core + path,
         body=dumps(body) if isinstance(body, dict) else body,
         headers=_headers(token, attempt, "application/json"),
         timeout=timeout,
+        deadline=deadline,
+        cancelled=cancelled,
         context=ctx,
         limit=1024 * 1024,
     )
     if status < 200 or status >= 300:
         code = ""
         try:
-            code = json.loads(payload).get("code", "")
-        except json.JSONDecodeError:
+            obj = json.loads(payload)
+            if isinstance(obj, dict) and isinstance(obj.get("code"), str):
+                code = obj["code"]
+        except (UnicodeDecodeError, json.JSONDecodeError):
             code = ""
         raise ProtocolError(status, code)
     return decode_reply(status, payload)
@@ -149,7 +159,10 @@ def post_json(core, ctx, path, body, token="", attempt="", timeout=60):
 def decode_reply(status, payload):
     if not payload:
         return {}
-    reply = json.loads(payload)
+    try:
+        reply = json.loads(payload)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ProtocolError(status, "invalid_message") from None
     if not isinstance(reply, dict) or reply.get("protocol_version") != PROTOCOL_VERSION:
         raise ProtocolError(status, "incompatible_protocol")
     return reply
@@ -177,6 +190,7 @@ def post_stopped(core, ctx, token, assignment, reason):
             stopped_request(reason),
             token,
             assignment.get("attempt_token", ""),
+            timeout=5,
         )
     except (ProtocolError, OriginRejected, OSError):
         return
@@ -288,6 +302,8 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
                     token,
                     assignment.get("attempt_token", ""),
                     timeout=timeout,
+                    deadline=flag.deadline,
+                    cancelled=flag.stopped,
                 )
             except ProtocolError as err:
                 if err.code == "session_closed":
@@ -318,6 +334,37 @@ def renew_loop(core, ctx, token, assignment, lease_seconds, run, flag, done):
         watcher.join(timeout=2)
 
 
+def heartbeat_loop(core, ctx, session, token, run, stop, interval):
+    sampler = Sampler()
+    delay = interval
+    failures = 0
+    while not stop.wait(delay):
+        try:
+            body = post_json(
+                core,
+                ctx,
+                "/worker/v1/sessions/" + session + "/heartbeat",
+                sampler.heartbeat(),
+                token,
+                timeout=min(interval, 10),
+                cancelled=stop.is_set,
+            )
+        except (ProtocolError, OriginRejected, OSError) as err:
+            if stop.is_set():
+                return
+            if isinstance(err, ProtocolError) and err.status not in (408, 429) and err.status < 500:
+                apply_control(run, core, ctx, token, {"terminate": True})
+                return
+            failures = min(failures + 1, 5)
+            delay = min(interval, 2 ** (failures - 1))
+            continue
+        failures = 0
+        delay = interval
+        apply_control(run, core, ctx, token, body.get("control") or {})
+        if run.terminated:
+            return
+
+
 def serve(core, ctx, worker_id, manifest_sha, free_slots=1, *, file_ctx=None):
     hello = post_json(
         core,
@@ -336,25 +383,12 @@ def serve(core, ctx, worker_id, manifest_sha, free_slots=1, *, file_ctx=None):
     if not isinstance(lease_seconds, int) or lease_seconds < 1:
         lease_seconds = 30
 
-    def beat():
-        interval = hello.get("heartbeat_interval_seconds")
-        if not isinstance(interval, int) or interval < 1:
-            interval = 10
-        sampler = Sampler()
-        while not stop.wait(interval):
-            try:
-                body = post_json(
-                    core,
-                    ctx,
-                    "/worker/v1/sessions/" + session + "/heartbeat",
-                    sampler.heartbeat(),
-                    token,
-                )
-            except (ProtocolError, OriginRejected, OSError):
-                return
-            apply_control(run, core, ctx, token, body.get("control") or {})
-
-    beat_thread = threading.Thread(target=beat, daemon=True)
+    interval = hello.get("heartbeat_interval_seconds")
+    if type(interval) is not int or interval < 1:
+        interval = 10
+    beat_thread = threading.Thread(
+        target=heartbeat_loop, args=(core, ctx, session, token, run, stop, interval), daemon=True
+    )
     beat_thread.start()
     try:
         control = hello.get("control") or {}
@@ -379,6 +413,7 @@ def serve(core, ctx, worker_id, manifest_sha, free_slots=1, *, file_ctx=None):
                 "/worker/v1/sessions/" + session + "/pull",
                 pull_request(str(uuid.uuid4()), free_slots, wait),
                 token,
+                cancelled=lambda: run.terminated,
             )
             control = pull.get("control") or {}
             assignments = pull.get("assignments") or []
@@ -467,13 +502,21 @@ def finish_assignment(core, ctx, token, assignment, run, lease_seconds, control=
         except (KeyError, ValueError, OriginRejected):
             return fail(core, ctx, token, assignment, run, flag, "engine_error", "origin_rejected")
         attempt_id = assignment["attempt_id"]
+        flag.deadline = deadline.timestamp()
         flag.lease_until = lease.timestamp()
         renewer.start()
         started = True
         if flag.outcome:
             return None
         try:
-            status, pdf = request("GET", source["href"], context=file_ctx, limit=MAX_INPUT)
+            status, pdf = request(
+                "GET",
+                source["href"],
+                context=file_ctx,
+                limit=MAX_INPUT,
+                deadline=flag.deadline,
+                cancelled=flag.stopped,
+            )
         except (OSError, http.client.HTTPException, OriginRejected):
             if flag.outcome:
                 return None
@@ -532,6 +575,8 @@ def finish_assignment(core, ctx, token, assignment, run, lease_seconds, control=
                 body=result_bytes,
                 headers={"Content-Type": MIME[fmt]},
                 context=file_ctx,
+                deadline=flag.deadline,
+                cancelled=flag.stopped,
                 limit=1024 * 1024,
             )
         except (OSError, http.client.HTTPException, OriginRejected):
@@ -581,7 +626,13 @@ def post_attempt(core, ctx, token, assignment, run, flag, path, body):
             body,
             token,
             assignment.get("attempt_token", ""),
+            deadline=flag.deadline,
+            cancelled=flag.stopped,
         )
+    except OSError:
+        if flag.outcome:
+            return None
+        raise
     except ProtocolError as err:
         if flag.outcome:
             return None

@@ -1,8 +1,11 @@
 """HTTPS-only dialing. Redirects are not followed."""
 
-import http.client
+import asyncio
 import ssl
+import time
 from urllib.parse import urlsplit
+
+import httpx
 
 
 class OriginRejected(Exception):
@@ -26,6 +29,46 @@ def require_https(raw: str):
     raise OriginRejected("invalid HTTPS origin")
 
 
+async def _exchange(method, url, body, headers, ctx, limit, read_body):
+    async with (
+        httpx.AsyncClient(verify=ctx, trust_env=False, follow_redirects=False, timeout=None) as client,
+        client.stream(method, url, content=body, headers=headers) as response,
+    ):
+        if 300 <= response.status_code < 400:
+            raise OriginRejected("redirect rejected")
+        data = bytearray()
+        if read_body:
+            async for chunk in response.aiter_raw():
+                if len(data) + len(chunk) > limit:
+                    raise OriginRejected("response too large")
+                data.extend(chunk)
+        return response.status_code, bytes(data)
+
+
+async def _bounded(exchange, seconds, cancelled):
+    # Cancellation reaches connect, request body, response headers and stream reads.
+    # The timeout covers the entire operation even if bytes keep arriving.
+    end = asyncio.get_running_loop().time() + seconds
+    if seconds <= 0 or (cancelled and cancelled()):
+        raise TimeoutError("transfer stopped")
+    task = asyncio.create_task(exchange())
+    try:
+        while True:
+            remaining = end - asyncio.get_running_loop().time()
+            if remaining <= 0 or (cancelled and cancelled()):
+                raise TimeoutError("transfer stopped")
+            done, _ = await asyncio.wait(
+                [task], timeout=min(remaining, 0.1) if cancelled else remaining
+            )
+            if done:
+                if asyncio.get_running_loop().time() > end or (cancelled and cancelled()):
+                    raise TimeoutError("transfer stopped")
+                return task.result()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def request(
     method,
     raw_url,
@@ -36,28 +79,19 @@ def request(
     limit=8 * 1024 * 1024,
     *,
     read_body=True,
+    deadline=None,
+    cancelled=None,
 ):
-    parsed = require_https(raw_url)
-    port = parsed.port or 443
-    path = parsed.path or "/"
-    if parsed.query:
-        path = path + "?" + parsed.query
+    require_https(raw_url)
     ctx = context or ssl.create_default_context()
-    conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=timeout, context=ctx)
-    resp = None
+    outgoing = {"Accept-Encoding": "identity", **(headers or {})}
+    remaining = min(timeout, deadline - time.time()) if deadline is not None else timeout
+
+    def exchange():
+        return _exchange(method, raw_url, body, outgoing, ctx, limit, read_body)
+
     try:
-        conn.request(method, path, body=body, headers=headers or {})
-        resp = conn.getresponse()
-        if 300 <= resp.status < 400:
-            resp.read(1024)
-            raise OriginRejected("storage response rejected")
-        if not read_body:
-            return resp.status, b""
-        payload = resp.read(limit + 1)
-        if len(payload) > limit:
-            raise OriginRejected("storage response rejected")
-        return resp.status, payload
-    finally:
-        if resp is not None:
-            resp.close()
-        conn.close()
+        return asyncio.run(_bounded(exchange, remaining, cancelled))
+    except (httpx.HTTPError, httpx.InvalidURL):
+        # A library error can include a signed URL. Never propagate it to logs.
+        raise OSError("HTTPS request failed") from None

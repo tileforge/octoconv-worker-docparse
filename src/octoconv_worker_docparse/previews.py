@@ -53,6 +53,8 @@ def preview_receipts(pdf, assignment, file_ctx, flag, deadline):
                         read_body=False,
                         headers={"Content-Type": "image/" + fmt},
                         timeout=timeout,
+                        deadline=until,
+                        cancelled=lambda: bool(flag.outcome),
                     )
                     if 200 <= status < 300:
                         receipts.append(
